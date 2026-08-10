@@ -32,6 +32,7 @@ interface Session {
   last_message: string;
   created_at: string;
   updated_at: string;
+  title?: string;
 }
 
 interface Document {
@@ -210,6 +211,10 @@ export default function App() {
   const [toast, setToast] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<{ type: 'document' | 'session'; id: string; name: string } | null>(null);
 
+  // Editing Chat Title State
+  const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState('');
+
   const showToast = (type: 'success' | 'error' | 'info', text: string) => {
     setToast({ type, text });
     setTimeout(() => {
@@ -218,9 +223,20 @@ export default function App() {
   };
 
 
-  // Initial Fetches
+  // Initial Fetches with automatic retries in case the backend is booting up
   useEffect(() => {
-    fetchSessions();
+    let retryCount = 0;
+    const maxRetries = 6;
+
+    const runInit = async () => {
+      const success = await fetchSessions();
+      if (!success && retryCount < maxRetries) {
+        retryCount++;
+        setTimeout(runInit, 1500); // Retry every 1.5 seconds
+      }
+    };
+
+    runInit();
     fetchDocuments();
   }, []);
 
@@ -249,8 +265,6 @@ export default function App() {
     }
   }, [inputText]);
 
-
-
   const fetchSessions = async () => {
     try {
       const res = await fetch(`${BACKEND_URL}/api/sessions`);
@@ -261,10 +275,12 @@ export default function App() {
         if (data.length > 0 && !currentSessionId) {
           selectSession(data[0].id);
         }
+        return true;
       }
     } catch (err) {
       console.error('Error fetching sessions:', err);
     }
+    return false;
   };
 
   const fetchDocuments = async () => {
@@ -298,12 +314,43 @@ export default function App() {
     setActiveTab('chat');
   };
 
+  const handleSaveTitle = async (id: string) => {
+    if (!editingTitle.trim()) {
+      setEditingSessionId(null);
+      return;
+    }
+    
+    const originalSessions = [...sessions];
+    
+    // Optimistically update local session list
+    setSessions(prev => prev.map(s => s.id === id ? { ...s, title: editingTitle.trim() } : s));
+    setEditingSessionId(null);
+    
+    try {
+      const res = await fetch(`${BACKEND_URL}/api/sessions/${id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: editingTitle.trim() })
+      });
+      
+      if (!res.ok) {
+        showToast('error', 'Failed to update chat title.');
+        setSessions(originalSessions);
+      }
+    } catch (err) {
+      console.error('Error saving title:', err);
+      showToast('error', 'Network error. Title update failed.');
+      setSessions(originalSessions);
+    }
+  };
+
   const deleteSessionTrigger = (id: string, name: string, e: React.MouseEvent) => {
     e.stopPropagation();
+    const cleanName = name && name.length > 40 ? name.substring(0, 40) + '...' : name;
     setConfirmDelete({
       type: 'session',
       id,
-      name: name || 'this conversation'
+      name: cleanName || 'this conversation'
     });
   };
 
@@ -585,20 +632,64 @@ export default function App() {
               <div 
                 key={session.id} 
                 className={`session-item ${currentSessionId === session.id ? 'active' : ''}`}
-                onClick={() => selectSession(session.id)}
+                onClick={() => {
+                  if (editingSessionId !== session.id) {
+                    selectSession(session.id);
+                  }
+                }}
               >
-                <span className="session-name" title={session.last_message}>
-                  {session.last_message || 'New Chat'}
-                </span>
-                <button 
-                  className="delete-session-btn"
-                  onClick={(e) => deleteSessionTrigger(session.id, session.last_message, e)}
-                >
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                    <polyline points="3 6 5 6 21 6"></polyline>
-                    <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
-                  </svg>
-                </button>
+                {editingSessionId === session.id ? (
+                  <input
+                    type="text"
+                    className="edit-title-input"
+                    value={editingTitle}
+                    onChange={(e) => setEditingTitle(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        handleSaveTitle(session.id);
+                      } else if (e.key === 'Escape') {
+                        setEditingSessionId(null);
+                      }
+                    }}
+                    onBlur={() => handleSaveTitle(session.id)}
+                    autoFocus
+                    onClick={(e) => e.stopPropagation()}
+                  />
+                ) : (
+                  <span className="session-name" title={session.title || session.last_message}>
+                    {session.title || session.last_message || 'New Chat'}
+                  </span>
+                )}
+                
+                <div className="session-actions" onClick={(e) => e.stopPropagation()}>
+                  {editingSessionId !== session.id && (
+                    <button 
+                      className="edit-session-btn"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setEditingSessionId(session.id);
+                        setEditingTitle(session.title || session.last_message || 'New Chat');
+                      }}
+                      title="Edit chat title"
+                    >
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path>
+                        <path d="M18.5 2.5a2.121 2.121 0 1 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path>
+                      </svg>
+                    </button>
+                  )}
+                  
+                  <button 
+                    className="delete-session-btn"
+                    onClick={(e) => deleteSessionTrigger(session.id, session.title || session.last_message, e)}
+                    title="Delete chat"
+                  >
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                      <polyline points="3 6 5 6 21 6"></polyline>
+                      <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+                    </svg>
+                  </button>
+                </div>
               </div>
             ))}
           </div>

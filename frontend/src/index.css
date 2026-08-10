@@ -91,7 +91,6 @@ body {
   transition: transform var(--transition-normal), width var(--transition-normal), margin var(--transition-normal), opacity var(--transition-normal);
   flex-shrink: 0;
   z-index: 100;
-  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.4);
 }
 
 .sidebar.collapsed {
@@ -251,14 +250,58 @@ body {
   transition: opacity var(--transition-fast), color var(--transition-fast);
 }
 
+.session-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.edit-session-btn {
+  background: none;
+  border: none;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 4px;
+  border-radius: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transition: opacity var(--transition-fast), color var(--transition-fast);
+}
+
+.session-item:hover .edit-session-btn,
 .session-item:hover .delete-session-btn {
   opacity: 1;
+}
+
+.edit-session-btn:hover {
+  color: var(--text-primary);
+  background-color: rgba(255, 255, 255, 0.08);
 }
 
 .delete-session-btn:hover {
   color: var(--status-danger);
   background-color: var(--status-danger-bg);
 }
+
+.edit-title-input {
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--border-focus);
+  border-radius: 4px;
+  color: var(--text-primary);
+  font-size: 0.86rem;
+  padding: 2px 6px;
+  width: calc(100% - 30px);
+  outline: none;
+  font-family: inherit;
+}
+
+.edit-title-input:focus {
+  border-color: var(--accent-primary);
+  background: rgba(255, 255, 255, 0.08);
+}
+
 
 /* Main Panel styling flat viewport-fill layout */
 .main-panel {

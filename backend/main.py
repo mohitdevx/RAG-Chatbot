@@ -64,6 +64,9 @@ class ChatRequest(BaseModel):
     message: str
     session_id: Optional[str] = None
 
+class UpdateSessionRequest(BaseModel):
+    title: str
+
 # Background Task for parsing, chunking, and embedding
 def process_and_index_document(doc_id: str, filename: str, file_bytes: bytes):
     db = get_db()
@@ -205,6 +208,16 @@ async def list_sessions():
         # Include last message preview if available
         messages = session.get("messages", [])
         session["last_message"] = messages[-1]["content"] if messages else "No messages"
+        
+        # Determine standard title
+        if "title" not in session or not session["title"]:
+            first_user_msg = "New Chat"
+            for m in messages:
+                if m.get("role") == "user":
+                    first_user_msg = m.get("content", "New Chat")
+                    break
+            session["title"] = first_user_msg
+            
         sessions.append(session)
     return sessions
 
@@ -247,6 +260,25 @@ async def delete_session(session_id: str):
         db.chat_sessions.delete_one({"session_id": session_id})
         
     return {"message": "Session history deleted successfully"}
+
+@app.patch("/api/sessions/{session_id}")
+async def update_session(session_id: str, request: UpdateSessionRequest):
+    db = get_db()
+    if db is None:
+        raise HTTPException(status_code=500, detail="Database connection not available")
+        
+    try:
+        db.chat_sessions.update_one(
+            {"_id": ObjectId(session_id)},
+            {"$set": {"title": request.title, "updated_at": datetime.utcnow()}}
+        )
+    except Exception:
+        db.chat_sessions.update_one(
+            {"session_id": session_id},
+            {"$set": {"title": request.title, "updated_at": datetime.utcnow()}}
+        )
+        
+    return {"message": "Session updated successfully"}
 
 @app.post("/api/chat")
 async def chat_endpoint(request: ChatRequest):
@@ -327,12 +359,16 @@ async def chat_endpoint(request: ChatRequest):
             {"role": "assistant", "content": full_answer, "timestamp": datetime.utcnow()}
         ]
         
+        set_payload = {"updated_at": datetime.utcnow()}
+        if not session or not session.get("title"):
+            set_payload["title"] = request.message
+
         try:
             db.chat_sessions.update_one(
                 {"_id": ObjectId(session_id)},
                 {
                     "$push": {"messages": {"$each": new_messages}},
-                    "$set": {"updated_at": datetime.utcnow()}
+                    "$set": set_payload
                 }
             )
         except Exception:
@@ -340,7 +376,7 @@ async def chat_endpoint(request: ChatRequest):
                 {"session_id": session_id},
                 {
                     "$push": {"messages": {"$each": new_messages}},
-                    "$set": {"updated_at": datetime.utcnow()}
+                    "$set": set_payload
                 }
             )
             
@@ -411,12 +447,16 @@ async def websocket_chat_endpoint(websocket: WebSocket):
                 {"role": "assistant", "content": full_answer, "timestamp": datetime.utcnow()}
             ]
             
+            set_payload = {"updated_at": datetime.utcnow()}
+            if not session or not session.get("title"):
+                set_payload["title"] = message
+
             try:
                 db.chat_sessions.update_one(
                     {"_id": ObjectId(session_id)},
                     {
                         "$push": {"messages": {"$each": new_messages}},
-                        "$set": {"updated_at": datetime.utcnow()}
+                        "$set": set_payload
                     }
                 )
             except Exception:
@@ -424,7 +464,7 @@ async def websocket_chat_endpoint(websocket: WebSocket):
                     {"session_id": session_id},
                     {
                         "$push": {"messages": {"$each": new_messages}},
-                        "$set": {"updated_at": datetime.utcnow()}
+                        "$set": set_payload
                     }
                 )
                 
