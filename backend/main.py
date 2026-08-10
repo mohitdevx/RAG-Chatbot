@@ -8,6 +8,69 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from bson import ObjectId
 from datetime import datetime
+import hashlib
+import secrets
+import hmac
+import time
+import base64
+from fastapi import Header
+
+SECRET_KEY = "rag-chatbot-super-secret-signing-key"
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_hex(16)
+    hashed = hashlib.sha256((password + salt).encode('utf-8')).hexdigest()
+    return f"{salt}:{hashed}"
+
+def verify_password(password: str, hashed_password: str) -> bool:
+    try:
+        salt, hashed = hashed_password.split(":")
+        check = hashlib.sha256((password + salt).encode('utf-8')).hexdigest()
+        return hmac.compare_digest(check, hashed)
+    except Exception:
+        return False
+
+def create_access_token(data: dict, expires_in: int = 86400) -> str:
+    payload = data.copy()
+    payload["exp"] = int(time.time()) + expires_in
+    payload_bytes = json.dumps(payload).encode('utf-8')
+    payload_b64 = base64.urlsafe_b64encode(payload_bytes).decode('utf-8').rstrip('=')
+    signature = hmac.new(SECRET_KEY.encode('utf-8'), payload_b64.encode('utf-8'), hashlib.sha256).hexdigest()
+    return f"{payload_b64}.{signature}"
+
+def decode_access_token(token: str) -> Optional[dict]:
+    try:
+        parts = token.split(".")
+        if len(parts) != 2:
+            return None
+        payload_b64, signature = parts
+        expected_sig = hmac.new(SECRET_KEY.encode('utf-8'), payload_b64.encode('utf-8'), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected_sig, signature):
+            return None
+        padding = '=' * (4 - len(payload_b64) % 4)
+        payload_bytes = base64.urlsafe_b64decode(payload_b64 + padding)
+        payload = json.loads(payload_bytes.decode('utf-8'))
+        if payload.get("exp", 0) < time.time():
+            return None
+        return payload
+    except Exception:
+        return None
+
+async def get_current_user(authorization: Optional[str] = Header(None)):
+    if not authorization:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    try:
+        parts = authorization.split(" ")
+        if len(parts) != 2 or parts[0].lower() != "bearer":
+            raise HTTPException(status_code=401, detail="Invalid authorization header format")
+        token = parts[1]
+        payload = decode_access_token(token)
+        if not payload:
+            raise HTTPException(status_code=401, detail="Token is invalid or expired")
+        return payload
+    except Exception:
+        raise HTTPException(status_code=401, detail="Invalid token")
+
 
 # Import local services
 from config import settings
@@ -67,6 +130,15 @@ class ChatRequest(BaseModel):
 class UpdateSessionRequest(BaseModel):
     title: str
 
+class UserRegister(BaseModel):
+    username: str
+    password: str
+
+class UserLogin(BaseModel):
+    username: str
+    password: str
+
+
 # Background Task for parsing, chunking, and embedding
 def process_and_index_document(doc_id: str, filename: str, file_bytes: bytes):
     db = get_db()
@@ -116,21 +188,22 @@ def process_and_index_document(doc_id: str, filename: str, file_bytes: bytes):
 @app.post("/api/upload")
 async def upload_document(
     background_tasks: BackgroundTasks,
-    file: UploadFile = File(...)
+    file: UploadFile = File(...),
+    current_user: dict = Depends(get_current_user)
 ):
     db = get_db()
     if db is None:
         raise HTTPException(status_code=500, detail="Database connection not available")
         
-    # Read file contents
+    username = current_user["sub"]
     file_bytes = await file.read()
     filename = file.filename
     size_bytes = len(file_bytes)
     
     # Check if a document with the same filename already exists to prevent duplicate chunks in Qdrant and metadata entries
-    existing_doc = db.documents.find_one({"filename": filename})
+    existing_doc = db.documents.find_one({"filename": filename, "username": username})
     if existing_doc:
-        logger.info(f"Overwriting existing document: {filename} (ID: {existing_doc['_id']})")
+        logger.info(f"Overwriting existing document for user {username}: {filename} (ID: {existing_doc['_id']})")
         # Delete old document's chunks from Qdrant
         vector_store.delete_document_chunks(str(existing_doc["_id"]))
         # Delete old document's metadata entry from MongoDB
@@ -138,6 +211,7 @@ async def upload_document(
         
     # Save document entry with status "processing"
     doc_metadata = {
+        "username": username,
         "filename": filename,
         "size_bytes": size_bytes,
         "status": "processing",
@@ -160,13 +234,14 @@ async def upload_document(
     }
 
 @app.get("/api/documents")
-async def list_documents():
+async def list_documents(current_user: dict = Depends(get_current_user)):
     db = get_db()
     if db is None:
         return []
         
+    username = current_user["sub"]
     documents = []
-    cursor = db.documents.find().sort("uploaded_at", -1)
+    cursor = db.documents.find({"username": username}).sort("uploaded_at", -1)
     for doc in cursor:
         doc["id"] = str(doc["_id"])
         del doc["_id"]
@@ -174,15 +249,16 @@ async def list_documents():
     return documents
 
 @app.delete("/api/documents/{document_id}")
-async def delete_document(document_id: str):
+async def delete_document(document_id: str, current_user: dict = Depends(get_current_user)):
     db = get_db()
     if db is None:
         raise HTTPException(status_code=500, detail="Database connection not available")
         
+    username = current_user["sub"]
     # Check if doc exists
-    doc = db.documents.find_one({"_id": ObjectId(document_id)})
+    doc = db.documents.find_one({"_id": ObjectId(document_id), "username": username})
     if not doc:
-        raise HTTPException(status_code=404, detail="Document not found")
+        raise HTTPException(status_code=404, detail="Document not found or unauthorized")
         
     # 1. Delete chunks from Qdrant
     qdrant_deleted = vector_store.delete_document_chunks(document_id)
@@ -194,14 +270,51 @@ async def delete_document(document_id: str):
     
     return {"message": "Document and associated chunks deleted successfully"}
 
+@app.post("/api/register")
+async def register(user: UserRegister):
+    db = get_db()
+    if db is None:
+        raise HTTPException(status_code=500, detail="Database connection not available")
+        
+    existing_user = db.users.find_one({"username": user.username})
+    if existing_user:
+        raise HTTPException(status_code=400, detail="Username already exists")
+        
+    hashed = hash_password(user.password)
+    new_user = {
+        "username": user.username,
+        "password": hashed,
+        "created_at": datetime.utcnow()
+    }
+    db.users.insert_one(new_user)
+    return {"message": "User registered successfully"}
+
+@app.post("/api/login")
+async def login(user: UserLogin):
+    db = get_db()
+    if db is None:
+        raise HTTPException(status_code=500, detail="Database connection not available")
+        
+    db_user = db.users.find_one({"username": user.username})
+    if not db_user or not verify_password(user.password, db_user["password"]):
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+        
+    token = create_access_token({"sub": user.username})
+    return {"access_token": token, "token_type": "bearer", "username": user.username}
+
+@app.get("/api/me")
+async def get_me(current_user: dict = Depends(get_current_user)):
+    return {"username": current_user["sub"]}
+
 @app.get("/api/sessions")
-async def list_sessions():
+async def list_sessions(current_user: dict = Depends(get_current_user)):
     db = get_db()
     if db is None:
         return []
         
+    username = current_user["sub"]
     sessions = []
-    cursor = db.chat_sessions.find().sort("updated_at", -1)
+    cursor = db.chat_sessions.find({"username": username}).sort("updated_at", -1)
     for session in cursor:
         session["id"] = str(session["_id"])
         del session["_id"]
@@ -222,21 +335,23 @@ async def list_sessions():
     return sessions
 
 @app.get("/api/sessions/{session_id}")
-async def get_session(session_id: str):
+async def get_session(session_id: str, current_user: dict = Depends(get_current_user)):
     db = get_db()
     if db is None:
         raise HTTPException(status_code=500, detail="Database connection not available")
         
+    username = current_user["sub"]
     try:
-        session = db.chat_sessions.find_one({"_id": ObjectId(session_id)})
+        session = db.chat_sessions.find_one({"_id": ObjectId(session_id), "username": username})
     except Exception:
         # Check if query is string instead of ObjectId
-        session = db.chat_sessions.find_one({"session_id": session_id})
+        session = db.chat_sessions.find_one({"session_id": session_id, "username": username})
         
     if not session:
         # Create session if it doesn't exist yet (for custom user session IDs)
         new_session = {
             "session_id": session_id,
+            "username": username,
             "messages": [],
             "created_at": datetime.utcnow(),
             "updated_at": datetime.utcnow()
@@ -249,47 +364,51 @@ async def get_session(session_id: str):
     return session
 
 @app.delete("/api/sessions/{session_id}")
-async def delete_session(session_id: str):
+async def delete_session(session_id: str, current_user: dict = Depends(get_current_user)):
     db = get_db()
     if db is None:
         raise HTTPException(status_code=500, detail="Database connection not available")
         
+    username = current_user["sub"]
     try:
-        db.chat_sessions.delete_one({"_id": ObjectId(session_id)})
+        db.chat_sessions.delete_one({"_id": ObjectId(session_id), "username": username})
     except Exception:
-        db.chat_sessions.delete_one({"session_id": session_id})
+        db.chat_sessions.delete_one({"session_id": session_id, "username": username})
         
     return {"message": "Session history deleted successfully"}
 
 @app.patch("/api/sessions/{session_id}")
-async def update_session(session_id: str, request: UpdateSessionRequest):
+async def update_session(session_id: str, request: UpdateSessionRequest, current_user: dict = Depends(get_current_user)):
     db = get_db()
     if db is None:
         raise HTTPException(status_code=500, detail="Database connection not available")
         
+    username = current_user["sub"]
     try:
         db.chat_sessions.update_one(
-            {"_id": ObjectId(session_id)},
+            {"_id": ObjectId(session_id), "username": username},
             {"$set": {"title": request.title, "updated_at": datetime.utcnow()}}
         )
     except Exception:
         db.chat_sessions.update_one(
-            {"session_id": session_id},
+            {"session_id": session_id, "username": username},
             {"$set": {"title": request.title, "updated_at": datetime.utcnow()}}
         )
         
     return {"message": "Session updated successfully"}
 
 @app.post("/api/chat")
-async def chat_endpoint(request: ChatRequest):
+async def chat_endpoint(request: ChatRequest, current_user: dict = Depends(get_current_user)):
     db = get_db()
     if db is None:
         raise HTTPException(status_code=500, detail="Database connection not available")
         
+    username = current_user["sub"]
     session_id = request.session_id
     if not session_id:
         # Create a new session
         new_session = {
+            "username": username,
             "messages": [],
             "created_at": datetime.utcnow(),
             "updated_at": datetime.utcnow()
@@ -300,9 +419,9 @@ async def chat_endpoint(request: ChatRequest):
     # Get session history
     session = None
     try:
-        session = db.chat_sessions.find_one({"_id": ObjectId(session_id)})
+        session = db.chat_sessions.find_one({"_id": ObjectId(session_id), "username": username})
     except Exception:
-        session = db.chat_sessions.find_one({"session_id": session_id})
+        session = db.chat_sessions.find_one({"session_id": session_id, "username": username})
         
     history = []
     if session:
@@ -365,7 +484,7 @@ async def chat_endpoint(request: ChatRequest):
 
         try:
             db.chat_sessions.update_one(
-                {"_id": ObjectId(session_id)},
+                {"_id": ObjectId(session_id), "username": username},
                 {
                     "$push": {"messages": {"$each": new_messages}},
                     "$set": set_payload
@@ -373,7 +492,7 @@ async def chat_endpoint(request: ChatRequest):
             )
         except Exception:
             db.chat_sessions.update_one(
-                {"session_id": session_id},
+                {"session_id": session_id, "username": username},
                 {
                     "$push": {"messages": {"$each": new_messages}},
                     "$set": set_payload

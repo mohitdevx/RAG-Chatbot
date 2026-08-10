@@ -223,8 +223,115 @@ export default function App() {
   };
 
 
+  // Authentication State
+  const [token, setToken] = useState<string | null>(localStorage.getItem('token'));
+  const [username, setUsername] = useState<string | null>(localStorage.getItem('username'));
+  const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
+  
+  const [authUsername, setAuthUsername] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authConfirmPassword, setAuthConfirmPassword] = useState('');
+  const [authError, setAuthError] = useState('');
+  const [authLoading, setAuthLoading] = useState(false);
+
+  const handleLogout = () => {
+    localStorage.removeItem('token');
+    localStorage.removeItem('username');
+    setToken(null);
+    setUsername(null);
+    setSessions([]);
+    setMessages([]);
+    setCurrentSessionId(null);
+  };
+
+  const verifyToken = async () => {
+    try {
+      const res = await fetch(`${BACKEND_URL}/api/me`, {
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setUsername(data.username);
+        localStorage.setItem('username', data.username);
+      } else {
+        handleLogout();
+      }
+    } catch {
+      // Don't force logout on simple offline/network errors
+    }
+  };
+
+  useEffect(() => {
+    if (token) {
+      verifyToken();
+    }
+  }, [token]);
+
+  const handleAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError('');
+    
+    if (!authUsername.trim() || !authPassword.trim()) {
+      setAuthError('Please fill in all fields.');
+      return;
+    }
+    
+    if (authMode === 'register' && authPassword !== authConfirmPassword) {
+      setAuthError('Passwords do not match.');
+      return;
+    }
+    
+    setAuthLoading(true);
+    
+    try {
+      if (authMode === 'login') {
+        const res = await fetch(`${BACKEND_URL}/api/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: authUsername.trim(), password: authPassword.trim() })
+        });
+        
+        if (res.ok) {
+          const data = await res.json();
+          localStorage.setItem('token', data.access_token);
+          localStorage.setItem('username', data.username);
+          setToken(data.access_token);
+          setUsername(data.username);
+          setAuthUsername('');
+          setAuthPassword('');
+          showToast('success', `Welcome back, ${data.username}!`);
+        } else {
+          const data = await res.json();
+          setAuthError(data.detail || 'Invalid username or password.');
+        }
+      } else {
+        const res = await fetch(`${BACKEND_URL}/api/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: authUsername.trim(), password: authPassword.trim() })
+        });
+        
+        if (res.ok) {
+          showToast('success', 'Registration successful! Please sign in.');
+          setAuthMode('login');
+          setAuthPassword('');
+          setAuthConfirmPassword('');
+        } else {
+          const data = await res.json();
+          setAuthError(data.detail || 'Registration failed.');
+        }
+      }
+    } catch (err) {
+      console.error(err);
+      setAuthError('Network error. Check backend status.');
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
   // Initial Fetches with automatic retries in case the backend is booting up
   useEffect(() => {
+    if (!token) return;
     let retryCount = 0;
     const maxRetries = 6;
 
@@ -238,7 +345,7 @@ export default function App() {
 
     runInit();
     fetchDocuments();
-  }, []);
+  }, [token]);
 
   // Poll document statuses if any file is indexing
   useEffect(() => {
@@ -266,8 +373,11 @@ export default function App() {
   }, [inputText]);
 
   const fetchSessions = async () => {
+    if (!token) return false;
     try {
-      const res = await fetch(`${BACKEND_URL}/api/sessions`);
+      const res = await fetch(`${BACKEND_URL}/api/sessions`, {
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
       if (res.ok) {
         const data = await res.json();
         setSessions(data);
@@ -284,8 +394,11 @@ export default function App() {
   };
 
   const fetchDocuments = async () => {
+    if (!token) return;
     try {
-      const res = await fetch(`${BACKEND_URL}/api/documents`);
+      const res = await fetch(`${BACKEND_URL}/api/documents`, {
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
       if (res.ok) {
         const data = await res.json();
         setDocuments(data);
@@ -296,9 +409,12 @@ export default function App() {
   };
 
   const selectSession = async (id: string) => {
+    if (!token) return;
     setCurrentSessionId(id);
     try {
-      const res = await fetch(`${BACKEND_URL}/api/sessions/${id}`);
+      const res = await fetch(`${BACKEND_URL}/api/sessions/${id}`, {
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
       if (res.ok) {
         const data = await res.json();
         setMessages(data.messages || []);
@@ -329,7 +445,10 @@ export default function App() {
     try {
       const res = await fetch(`${BACKEND_URL}/api/sessions/${id}`, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
         body: JSON.stringify({ title: editingTitle.trim() })
       });
       
@@ -382,7 +501,10 @@ export default function App() {
     try {
       const response = await fetch(`${BACKEND_URL}/api/chat`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
         body: JSON.stringify({
           message: queryText,
           session_id: currentSessionId
@@ -515,6 +637,7 @@ export default function App() {
     try {
       const res = await fetch(`${BACKEND_URL}/api/upload`, {
         method: 'POST',
+        headers: { 'Authorization': `Bearer ${token}` },
         body: formData
       });
 
@@ -551,7 +674,10 @@ export default function App() {
 
     try {
       if (type === 'session') {
-        const res = await fetch(`${BACKEND_URL}/api/sessions/${id}`, { method: 'DELETE' });
+        const res = await fetch(`${BACKEND_URL}/api/sessions/${id}`, { 
+          method: 'DELETE',
+          headers: { 'Authorization': `Bearer ${token}` }
+        });
         if (res.ok) {
           setSessions(prev => prev.filter(s => s.id !== id));
           if (currentSessionId === id) {
@@ -562,7 +688,10 @@ export default function App() {
           showToast('error', 'Failed to delete conversation.');
         }
       } else if (type === 'document') {
-        const res = await fetch(`${BACKEND_URL}/api/documents/${id}`, { method: 'DELETE' });
+        const res = await fetch(`${BACKEND_URL}/api/documents/${id}`, { 
+          method: 'DELETE',
+          headers: { 'Authorization': `Bearer ${token}` }
+        });
         if (res.ok) {
           setDocuments(prev => prev.filter(doc => doc.id !== id));
           showToast('success', `"${name}" removed from knowledge base.`);
@@ -583,6 +712,90 @@ export default function App() {
     const i = Math.floor(Math.log(bytes) / Math.log(k));
     return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
   };
+
+  if (!token) {
+    return (
+      <div className="auth-container">
+        <div className="auth-box">
+          <div className="auth-header">
+            <div className="auth-logo">H4X</div>
+            <p className="auth-subtitle">Qwen Local RAG Assistant</p>
+          </div>
+          
+          <h2 className="auth-title">
+            {authMode === 'login' ? 'Welcome Back' : 'Create Account'}
+          </h2>
+          
+          <form onSubmit={handleAuthSubmit} className="auth-form">
+            {authError && <div className="auth-error-alert">{authError}</div>}
+            
+            <div className="auth-field">
+              <label className="auth-label">Username</label>
+              <input 
+                type="text" 
+                className="auth-input" 
+                placeholder="Enter username"
+                value={authUsername}
+                onChange={(e) => setAuthUsername(e.target.value)}
+                required
+                disabled={authLoading}
+              />
+            </div>
+            
+            <div className="auth-field">
+              <label className="auth-label">Password</label>
+              <input 
+                type="password" 
+                className="auth-input" 
+                placeholder="Enter password"
+                value={authPassword}
+                onChange={(e) => setAuthPassword(e.target.value)}
+                required
+                disabled={authLoading}
+              />
+            </div>
+            
+            {authMode === 'register' && (
+              <div className="auth-field">
+                <label className="auth-label">Confirm Password</label>
+                <input 
+                  type="password" 
+                  className="auth-input" 
+                  placeholder="Confirm password"
+                  value={authConfirmPassword}
+                  onChange={(e) => setAuthConfirmPassword(e.target.value)}
+                  required
+                  disabled={authLoading}
+                />
+              </div>
+            )}
+            
+            <button type="submit" className="auth-submit-btn" disabled={authLoading}>
+              {authLoading ? 'Please wait...' : authMode === 'login' ? 'Sign In' : 'Sign Up'}
+            </button>
+          </form>
+          
+          <div className="auth-toggle">
+            {authMode === 'login' ? (
+              <span>
+                Don't have an account?{' '}
+                <button className="auth-toggle-btn" onClick={() => { setAuthMode('register'); setAuthError(''); }} disabled={authLoading}>
+                  Sign Up
+                </button>
+              </span>
+            ) : (
+              <span>
+                Already have an account?{' '}
+                <button className="auth-toggle-btn" onClick={() => { setAuthMode('login'); setAuthError(''); }} disabled={authLoading}>
+                  Sign In
+                </button>
+              </span>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="app-container">
@@ -693,6 +906,24 @@ export default function App() {
               </div>
             ))}
           </div>
+        </div>
+
+        {/* User Profile / Logout section */}
+        <div className="sidebar-footer">
+          <div className="user-profile-info">
+            <div className="user-avatar">{username ? username[0].toUpperCase() : 'U'}</div>
+            <div className="user-details">
+              <span className="user-username">{username}</span>
+              <span className="user-role">User</span>
+            </div>
+          </div>
+          <button className="logout-btn" onClick={handleLogout} title="Log Out">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
+              <polyline points="16 17 21 12 16 7"></polyline>
+              <line x1="21" y1="12" x2="9" y2="12"></line>
+            </svg>
+          </button>
         </div>
       </aside>
 
