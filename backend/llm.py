@@ -1,5 +1,7 @@
 import logging
 import threading
+import json
+import requests
 from typing import Iterator, List, Dict
 from transformers import AutoModelForCausalLM, AutoTokenizer, TextIteratorStreamer
 import torch
@@ -17,6 +19,9 @@ class LLMService:
 
     def load_model(self):
         """Loads tokenizer and model from local cache or HuggingFace."""
+        if getattr(settings, "LLM_MODE", "local") in ["nvidia", "gemini"]:
+            return
+            
         if self._model is not None:
             return
             
@@ -62,8 +67,11 @@ class LLMService:
         if contexts:
             context_str = "\n\n".join([f"--- Source Chunk ---\n{ctx}" for ctx in contexts])
             system_content = (
-                "You are H4X, a strict AI assistant that answers questions based ONLY on the Context below.\n"
-                "If the answer is not explicitly mentioned in the Context, respond EXACTLY with: 'I cannot find the answer in the provided documents.' Do not make up any facts.\n\n"
+                "You are H4X, a friendly, precise, and helpful AI assistant.\n"
+                "You have access to retrieved source document contexts below to help answer questions about the documents.\n\n"
+                "Follow these guidelines:\n"
+                "1. If the user's question is asking about the documents, files, or data, answer using the Context below. Identify specific matching records, retrieve all details (such as Bedrooms, Age, Distance, Price, Salary) exactly as they appear in the Context, and do not make up details. If the Context does not contain the answer to a document-related query, state that the information is not found in the documents.\n"
+                "2. If the user's question is a greeting, general knowledge query, code request, or general conversation that has no relation to the documents, ignore the Context and chat/answer normally using your general knowledge. Do not say 'the information is not found in the documents' for general questions.\n\n"
                 f"Context:\n{context_str}"
             )
         else:
@@ -91,10 +99,18 @@ class LLMService:
             add_generation_prompt=True
         )
 
-    def generate_stream(self, query: str, contexts: List[str], history: List[Dict[str, str]]) -> Iterator[str]:
+    def generate_stream(self, query: str, contexts: List[str], history: List[Dict[str, str]], llm_mode: str = None) -> Iterator[str]:
         """
-        Generates token response stream using TextIteratorStreamer in a background thread.
+        Generates token response stream. Supports both local and external NVIDIA/Gemini models.
         """
+        mode = llm_mode or getattr(settings, "LLM_MODE", "local")
+        if mode == "nvidia":
+            yield from self.generate_stream_nvidia(query, contexts, history)
+            return
+        elif mode == "gemini":
+            yield from self.generate_stream_gemini(query, contexts, history)
+            return
+
         try:
             # Ensure model is loaded
             self.load_model()
@@ -114,7 +130,7 @@ class LLMService:
                 **inputs,
                 streamer=streamer,
                 max_new_tokens=512,
-                do_sample=False  # Greedy decoding for high-fidelity QA and prompt coherence
+                do_sample=False  # Greedy decoding for high-fidelity exact copy
             )
             
             # Run generation in a separate thread to prevent blocking the async event loop
@@ -128,6 +144,161 @@ class LLMService:
         except Exception as e:
             logger.error(f"Error during streaming generation: {e}")
             yield f"Error: Unable to generate response. {str(e)}"
+
+    def generate_stream_nvidia(self, query: str, contexts: List[str], history: List[Dict[str, str]]) -> Iterator[str]:
+        """
+        Streams response from the external NVIDIA Model API using the OpenAI-compatible completions endpoint.
+        """
+        logger.info(f"Generating response using NVIDIA model: {settings.NVIDIA_MODEL}")
+        
+        try:
+            # Differentiates between RAG mode (when context is available) and General Chat mode.
+            if contexts:
+                context_str = "\n\n".join([f"--- Source Chunk ---\n{ctx}" for ctx in contexts])
+                system_content = (
+                    "You are H4X, a friendly, precise, and helpful AI assistant.\n"
+                    "You have access to retrieved source document contexts below to help answer questions about the documents.\n\n"
+                    "Follow these guidelines:\n"
+                    "1. If the user's question is asking about the documents, files, or data, answer using the Context below. Identify specific matching records, retrieve all details (such as Bedrooms, Age, Distance, Price, Salary) exactly as they appear in the Context, and do not make up details. If the Context does not contain the answer to a document-related query, state that the information is not found in the documents.\n"
+                    "2. If the user's question is a greeting, general knowledge query, code request, or general conversation that has no relation to the documents, ignore the Context and chat/answer normally using your general knowledge. Do not say 'the information is not found in the documents' for general questions.\n\n"
+                    f"Context:\n{context_str}"
+                )
+            else:
+                system_content = (
+                    "You are H4X, a friendly, precise, and helpful AI assistant.\n"
+                    "No specific document context is retrieved for this query. Answer the user's query directly and conversationally using your general knowledge."
+                )
+
+            # Build messages array in standard format
+            messages = [
+                {"role": "system", "content": system_content}
+            ]
+            
+            # Add conversation history (up to 20 messages for NVIDIA model context window)
+            for msg in history[-20:]:
+                messages.append({"role": msg["role"], "content": msg["content"]})
+                
+            # Add current user query
+            messages.append({"role": "user", "content": query})
+
+            # Check for API Key
+            if not settings.NVIDIA_API_KEY:
+                raise ValueError("NVIDIA_API_KEY is not set in environment or .env file.")
+
+            url = "https://integrate.api.nvidia.com/v1/chat/completions"
+            headers = {
+                "Authorization": f"Bearer {settings.NVIDIA_API_KEY}",
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream"
+            }
+            payload = {
+                "model": settings.NVIDIA_MODEL,
+                "messages": messages,
+                "stream": True,
+                "temperature": 1.0,
+                "top_p": 0.95,
+                "max_tokens": 16384,
+                "seed": 42
+            }
+
+            response = requests.post(url, headers=headers, json=payload, stream=True, timeout=120)
+            response.raise_for_status()
+
+            for line in response.iter_lines():
+                if line:
+                    decoded_line = line.decode('utf-8')
+                    if decoded_line.startswith("data: "):
+                        data_content = decoded_line[6:].strip()
+                        if data_content == "[DONE]":
+                            break
+                        try:
+                            data_json = json.loads(data_content)
+                            delta = data_json.get("choices", [{}])[0].get("delta", {})
+                            content = delta.get("content")
+                            if content is not None:
+                                yield content
+                        except Exception:
+                            pass
+                            
+        except Exception as e:
+            logger.error(f"Error during NVIDIA streaming generation: {e}")
+            yield f"Error: Unable to generate response from NVIDIA API. {str(e)}"
+
+    def generate_stream_gemini(self, query: str, contexts: List[str], history: List[Dict[str, str]]) -> Iterator[str]:
+        """
+        Streams response from the external Google Gemini API using its OpenAI-compatible completions endpoint.
+        """
+        logger.info(f"Generating response using Gemini model: {settings.GEMINI_MODEL}")
+        
+        try:
+            # Differentiates between RAG mode (when context is available) and General Chat mode.
+            if contexts:
+                context_str = "\n\n".join([f"--- Source Chunk ---\n{ctx}" for ctx in contexts])
+                system_content = (
+                    "You are H4X, a friendly, precise, and helpful AI assistant.\n"
+                    "You have access to retrieved source document contexts below to help answer questions about the documents.\n\n"
+                    "Follow these guidelines:\n"
+                    "1. If the user's question is asking about the documents, files, or data, answer using the Context below. Identify specific matching records, retrieve all details (such as Bedrooms, Age, Distance, Price, Salary) exactly as they appear in the Context, and do not make up details. If the Context does not contain the answer to a document-related query, state that the information is not found in the documents.\n"
+                    "2. If the user's question is a greeting, general knowledge query, code request, or general conversation that has no relation to the documents, ignore the Context and chat/answer normally using your general knowledge. Do not say 'the information is not found in the documents' for general questions.\n\n"
+                    f"Context:\n{context_str}"
+                )
+            else:
+                system_content = (
+                    "You are H4X, a friendly, precise, and helpful AI assistant.\n"
+                    "No specific document context is retrieved for this query. Answer the user's query directly and conversationally using your general knowledge."
+                )
+
+            # Build messages array in standard format
+            messages = [
+                {"role": "system", "content": system_content}
+            ]
+            
+            # Add conversation history (up to 20 messages for Gemini model context window)
+            for msg in history[-20:]:
+                messages.append({"role": msg["role"], "content": msg["content"]})
+                
+            # Add current user query
+            messages.append({"role": "user", "content": query})
+
+            # Check for API Key
+            if not settings.GEMINI_API_KEY:
+                raise ValueError("GEMINI_API_KEY is not set in environment or .env file.")
+
+            url = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+            headers = {
+                "Authorization": f"Bearer {settings.GEMINI_API_KEY}",
+                "Content-Type": "application/json"
+            }
+            payload = {
+                "model": settings.GEMINI_MODEL,
+                "messages": messages,
+                "stream": True,
+                "temperature": 1.0,
+                "max_tokens": 16384
+            }
+
+            response = requests.post(url, headers=headers, json=payload, stream=True, timeout=120)
+            response.raise_for_status()
+
+            for line in response.iter_lines():
+                if line:
+                    decoded_line = line.decode('utf-8')
+                    if decoded_line.startswith("data: "):
+                        data_content = decoded_line[6:].strip()
+                        if data_content == "[DONE]":
+                            break
+                        try:
+                            data_json = json.loads(data_content)
+                            delta = data_json.get("choices", [{}])[0].get("delta", {})
+                            content = delta.get("content")
+                            if content is not None:
+                                yield content
+                        except Exception:
+                            pass
+                            
+        except Exception as e:
+            logger.error(f"Error during Gemini streaming generation: {e}")
+            yield f"Error: Unable to generate response from Gemini API. {str(e)}"
 
 # Singleton instance
 llm_service = LLMService()

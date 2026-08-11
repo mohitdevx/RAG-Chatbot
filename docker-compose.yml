@@ -46,6 +46,11 @@ services:
       - LLM_MODEL_ID=Qwen/Qwen2.5-0.5B-Instruct
       - EMBEDDING_MODEL_ID=BAAI/bge-small-en-v1.5
       - HF_HOME=/app/hf_cache
+      - LLM_MODE=${LLM_MODE:-local}
+      - NVIDIA_API_KEY=${NVIDIA_API_KEY}
+      - NVIDIA_MODEL=${NVIDIA_MODEL:-stepfun-ai/step-3.7-flash}
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-3.5-flash}
     volumes:
       - hf_cache:/app/hf_cache
     depends_on:

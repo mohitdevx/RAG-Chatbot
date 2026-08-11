@@ -58,11 +58,27 @@ def process_pdf(file_bytes: bytes) -> str:
             text_content.append(page_text)
     return "\n\n".join(text_content)
 
-def process_csv(file_bytes: bytes) -> List[str]:
+def format_csv_value(header: str, val_str: str) -> str:
+    val_str = val_str.strip()
+    try:
+        if "." in val_str:
+            val = float(val_str)
+            # Format price/salary as currency (e.g. $1,234.56)
+            if any(k in header.lower() for k in ["price", "salary"]):
+                return f"${val:,.2f}"
+            return f"{val:,.2f}"
+        else:
+            val = int(val_str)
+            if any(k in header.lower() for k in ["price", "salary"]):
+                return f"${val:,}"
+            return f"{val:,}"
+    except ValueError:
+        return val_str
+
+def process_csv(file_bytes: bytes, filename: str = "") -> List[str]:
     """
-    Converts CSV rows into clean textual representations.
-    e.g., 'Row 1: Header1 = value1, Header2 = value2'
-    This format is much easier for an embedding model and LLM to parse than raw text.
+    Converts CSV rows into clean semantic textual representations.
+    e.g., 'Record in file.csv (Row 1): Header1 is value1, Header2 is value2.'
     """
     text_data = file_bytes.decode('utf-8', errors='ignore')
     csv_reader = csv.reader(io.StringIO(text_data))
@@ -75,14 +91,17 @@ def process_csv(file_bytes: bytes) -> List[str]:
     headers = [h.strip() for h in headers]
     row_texts = []
     
+    basename = filename.split('/')[-1] if filename else "data.csv"
+    
     for row_idx, row in enumerate(csv_reader):
         if not row:
             continue
         row_cells = []
         for col_idx, cell in enumerate(row):
             header = headers[col_idx] if col_idx < len(headers) else f"Column_{col_idx}"
-            row_cells.append(f"{header}: {cell.strip()}")
-        row_text = f"Row {row_idx + 1}: {', '.join(row_cells)}"
+            formatted_val = format_csv_value(header, cell)
+            row_cells.append(f"{header} is {formatted_val}")
+        row_text = f"Record in {basename} (Row {row_idx + 1}): {', '.join(row_cells)}."
         row_texts.append(row_text)
         
     return row_texts
@@ -102,32 +121,10 @@ def process_document(filename: str, file_bytes: bytes) -> List[Dict[str, Any]]:
             chunks = [{"text": chunk, "chunk_index": idx} for idx, chunk in enumerate(text_chunks)]
             
         elif ext == 'csv':
-            row_chunks = process_csv(file_bytes)
-            # Group rows if they are short, or just return them as individual chunks.
-            # Usually grouping 3-5 rows helps preserve neighborhood, or single rows if detailed.
-            # Let's group rows into chunks of ~500 chars to avoid too many small points
-            current_chunk = []
-            current_len = 0
-            chunk_idx = 0
+            row_chunks = process_csv(file_bytes, filename)
+            # Each row is its own chunk for high numeric search precision and context granularity
+            chunks = [{"text": row_text, "chunk_index": idx} for idx, row_text in enumerate(row_chunks)]
             
-            for row_text in row_chunks:
-                if current_len + len(row_text) > 600 and current_chunk:
-                    chunks.append({
-                        "text": "\n".join(current_chunk),
-                        "chunk_index": chunk_idx
-                    })
-                    chunk_idx += 1
-                    current_chunk = []
-                    current_len = 0
-                current_chunk.append(row_text)
-                current_len += len(row_text)
-                
-            if current_chunk:
-                chunks.append({
-                    "text": "\n".join(current_chunk),
-                    "chunk_index": chunk_idx
-                })
-                
         else: # Default to plain text parser (txt, md, log, etc.)
             full_text = file_bytes.decode('utf-8', errors='ignore')
             text_chunks = split_text_recursive(full_text)

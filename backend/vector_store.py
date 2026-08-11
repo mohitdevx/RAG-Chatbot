@@ -52,7 +52,7 @@ class VectorStore:
         except Exception as e:
             logger.error(f"Error checking/creating Qdrant collection: {e}")
 
-    def add_chunks(self, document_id: str, filename: str, chunks: List[Dict[str, Any]]) -> bool:
+    def add_chunks(self, document_id: str, filename: str, chunks: List[Dict[str, Any]], username: str) -> bool:
         """
         chunks: list of dicts, each with keys 'text', 'chunk_index'
         """
@@ -73,12 +73,13 @@ class VectorStore:
                             "document_id": document_id,
                             "filename": filename,
                             "chunk_index": chunk['chunk_index'],
-                            "text": chunk['text']
+                            "text": chunk['text'],
+                            "username": username
                         }
                     )
                 )
             
-            logger.info(f"Upserting {len(points)} vectors into Qdrant collection '{self.collection_name}'")
+            logger.info(f"Upserting {len(points)} vectors into Qdrant collection '{self.collection_name}' for user {username}")
             self.client.upsert(
                 collection_name=self.collection_name,
                 points=points
@@ -88,28 +89,131 @@ class VectorStore:
             logger.error(f"Failed to index chunks in Qdrant: {e}")
             return False
 
-    def search(self, query: str, limit: int = 5, score_threshold: float = 0.4) -> List[Dict[str, Any]]:
+    def search(self, query: str, username: str = None, limit: int = 5, score_threshold: float = 0.4) -> List[Dict[str, Any]]:
         try:
-            logger.info(f"Searching Qdrant for: {query}")
-            query_vector = self.encoder.encode(query, normalize_embeddings=True).tolist()
+            logger.info(f"Searching Qdrant for: {query} (user: {username})")
             
+            # Generate query vector
+            query_vector_np = self.encoder.encode(query, normalize_embeddings=True)
+            query_vector = query_vector_np.tolist()
+            
+            # 1. Lexical search for numbers/identifiers in the query
+            import re
+            numbers = re.findall(r"\b\d+\.\d+|\b\d{2,}\b", query)
+            floats = re.findall(r"\b\d\.\d\b", query)
+            numeric_tokens = list(set(numbers + floats))
+            
+            # Generate variants
+            variants = []
+            for token in numeric_tokens:
+                clean_token = token.replace(",", "")
+                try:
+                    if "." in clean_token:
+                        val = float(clean_token)
+                        variants.append(f"{val:,.2f}")
+                        variants.append(f"{val:,.1f}")
+                    else:
+                        val = int(clean_token)
+                        variants.append(f"{val:,}")
+                except ValueError:
+                    pass
+            
+            # Filter tokens
+            combined_tokens = list(set(numeric_tokens + variants))
+            filtered_tokens = []
+            for t in combined_tokens:
+                if "." in t:
+                    if len(t) >= 3:
+                        filtered_tokens.append(t)
+                else:
+                    if len(t) >= 2:
+                        filtered_tokens.append(t)
+            numeric_tokens = filtered_tokens
+            
+            lexical_results = []
+            if numeric_tokens:
+                logger.info(f"Numeric tokens extracted for lexical search: {numeric_tokens}")
+                for token in numeric_tokens:
+                    try:
+                        must_conditions = [
+                            models.FieldCondition(
+                                key="text",
+                                match=models.MatchText(text=token)
+                            )
+                        ]
+                        if username is not None:
+                            must_conditions.append(
+                                models.FieldCondition(
+                                    key="username",
+                                    match=models.MatchValue(value=username)
+                                )
+                            )
+                            
+                        scroll_res = self.client.scroll(
+                            collection_name=self.collection_name,
+                            scroll_filter=models.Filter(must=must_conditions),
+                            limit=5,
+                            with_vectors=True
+                        )
+                        for point in scroll_res[0]:
+                            if point.vector:
+                                # Calculate cosine similarity (dot product of normalized vectors)
+                                sim = sum(q * v for q, v in zip(query_vector, point.vector))
+                                # Only keep if it is semantically relevant to filter out wrong dataset pollution
+                                if sim >= score_threshold:
+                                    boosted_score = min(1.0, sim + 0.15)
+                                    lexical_results.append({
+                                        "text": point.payload["text"],
+                                        "filename": point.payload["filename"],
+                                        "document_id": point.payload["document_id"],
+                                        "chunk_index": point.payload["chunk_index"],
+                                        "score": boosted_score
+                                    })
+                    except Exception as scroll_err:
+                        logger.error(f"Scroll search error for token {token}: {scroll_err}")
+
+            # 2. Vector search for semantic context
+            must_conditions = []
+            if username is not None:
+                must_conditions.append(
+                    models.FieldCondition(
+                        key="username",
+                        match=models.MatchValue(value=username)
+                    )
+                )
+                
             search_result = self.client.search(
                 collection_name=self.collection_name,
                 query_vector=query_vector,
+                query_filter=models.Filter(must=must_conditions) if must_conditions else None,
                 limit=limit,
                 score_threshold=score_threshold
             )
             
-            results = []
+            vector_results = []
             for hit in search_result:
-                results.append({
+                vector_results.append({
                     "text": hit.payload["text"],
                     "filename": hit.payload["filename"],
                     "document_id": hit.payload["document_id"],
                     "chunk_index": hit.payload["chunk_index"],
                     "score": hit.score
                 })
-            return results
+            
+            # 3. Merge, deduplicate and sort by score descending
+            seen = set()
+            merged = []
+            for item in lexical_results + vector_results:
+                key = (item["document_id"], item["chunk_index"])
+                if key not in seen:
+                    seen.add(key)
+                    merged.append(item)
+                    
+            merged.sort(key=lambda x: x["score"], reverse=True)
+            
+            logger.info(f"Retrieved {len(merged)} unique chunks (Lexical: {len(lexical_results)}, Vector: {len(vector_results)})")
+            return merged[:limit]
+            
         except Exception as e:
             logger.error(f"Search failed: {e}")
             return []

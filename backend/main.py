@@ -126,17 +126,25 @@ class ChatMessage(BaseModel):
 class ChatRequest(BaseModel):
     message: str
     session_id: Optional[str] = None
+    llm_mode: Optional[str] = None
 
 class UpdateSessionRequest(BaseModel):
     title: str
 
 class UserRegister(BaseModel):
-    username: str
+    email: str
     password: str
+    fullname: str
 
 class UserLogin(BaseModel):
-    username: str
+    email: str
     password: str
+
+class UpdateProfileRequest(BaseModel):
+    fullname: Optional[str] = None
+    current_password: Optional[str] = None
+    new_password: Optional[str] = None
+
 
 
 # Background Task for parsing, chunking, and embedding
@@ -151,8 +159,15 @@ def process_and_index_document(doc_id: str, filename: str, file_bytes: bytes):
         if not chunks:
             raise ValueError("No text content could be extracted from document.")
             
+        # Get username from MongoDB metadata
+        username = "anonymous"
+        if db is not None:
+            doc = db.documents.find_one({"_id": ObjectId(doc_id)})
+            if doc:
+                username = doc.get("username", "anonymous")
+
         # 2. Add chunks to vector database
-        success = vector_store.add_chunks(doc_id, filename, chunks)
+        success = vector_store.add_chunks(doc_id, filename, chunks, username)
         
         if not success:
             raise ValueError("Failed to index chunks in vector store.")
@@ -276,14 +291,16 @@ async def register(user: UserRegister):
     if db is None:
         raise HTTPException(status_code=500, detail="Database connection not available")
         
-    existing_user = db.users.find_one({"username": user.username})
+    existing_user = db.users.find_one({"email": user.email})
     if existing_user:
-        raise HTTPException(status_code=400, detail="Username already exists")
+        raise HTTPException(status_code=400, detail="Email already exists")
         
     hashed = hash_password(user.password)
     new_user = {
-        "username": user.username,
+        "email": user.email,
+        "username": user.email, # fallback
         "password": hashed,
+        "fullname": user.fullname,
         "created_at": datetime.utcnow()
     }
     db.users.insert_one(new_user)
@@ -295,16 +312,58 @@ async def login(user: UserLogin):
     if db is None:
         raise HTTPException(status_code=500, detail="Database connection not available")
         
-    db_user = db.users.find_one({"username": user.username})
+    db_user = db.users.find_one({"email": user.email})
     if not db_user or not verify_password(user.password, db_user["password"]):
-        raise HTTPException(status_code=401, detail="Invalid username or password")
+        raise HTTPException(status_code=401, detail="Invalid email or password")
         
-    token = create_access_token({"sub": user.username})
-    return {"access_token": token, "token_type": "bearer", "username": user.username}
+    token = create_access_token({"sub": user.email})
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "email": user.email,
+        "fullname": db_user.get("fullname", user.email)
+    }
 
 @app.get("/api/me")
 async def get_me(current_user: dict = Depends(get_current_user)):
-    return {"username": current_user["sub"]}
+    db = get_db()
+    if db is None:
+        raise HTTPException(status_code=500, detail="Database connection not available")
+    db_user = db.users.find_one({"email": current_user["sub"]})
+    fullname = db_user.get("fullname", current_user["sub"]) if db_user else current_user["sub"]
+    return {"email": current_user["sub"], "fullname": fullname}
+
+@app.patch("/api/users/profile")
+async def update_profile(request: UpdateProfileRequest, current_user: dict = Depends(get_current_user)):
+    db = get_db()
+    if db is None:
+        raise HTTPException(status_code=500, detail="Database connection not available")
+        
+    email = current_user["sub"]
+    db_user = db.users.find_one({"email": email})
+    if not db_user:
+        raise HTTPException(status_code=404, detail="User not found")
+        
+    update_fields = {}
+    if request.fullname is not None:
+        if not request.fullname.strip():
+            raise HTTPException(status_code=400, detail="Fullname cannot be empty")
+        update_fields["fullname"] = request.fullname.strip()
+        
+    if request.new_password is not None:
+        if not request.current_password:
+            raise HTTPException(status_code=400, detail="Current password is required to change password")
+        if not verify_password(request.current_password, db_user["password"]):
+            raise HTTPException(status_code=400, detail="Incorrect current password")
+        if len(request.new_password) < 6:
+            raise HTTPException(status_code=400, detail="New password must be at least 6 characters long")
+        update_fields["password"] = hash_password(request.new_password)
+        
+    if not update_fields:
+        return {"message": "No changes made"}
+        
+    db.users.update_one({"email": email}, {"$set": update_fields})
+    return {"message": "Profile updated successfully"}
 
 @app.get("/api/sessions")
 async def list_sessions(current_user: dict = Depends(get_current_user)):
@@ -428,7 +487,7 @@ async def chat_endpoint(request: ChatRequest, current_user: dict = Depends(get_c
         history = session.get("messages", [])
         
     # 1. Search vector database for context
-    sources = vector_store.search(request.message, limit=4, score_threshold=0.55)
+    sources = vector_store.search(request.message, username=username, limit=3, score_threshold=0.40)
     contexts = [src["text"] for src in sources]
     
     # Create an asyncio queue to pass tokens between the generator thread and the event loop
@@ -438,7 +497,8 @@ async def chat_endpoint(request: ChatRequest, current_user: dict = Depends(get_c
     # Thread worker that consumes the synchronous generator
     def thread_worker():
         try:
-            for token in llm_service.generate_stream(request.message, contexts, history):
+            llm_mode = request.llm_mode or settings.LLM_MODE
+            for token in llm_service.generate_stream(request.message, contexts, history, llm_mode=llm_mode):
                 loop.call_soon_threadsafe(queue.put_nowait, {"type": "token", "token": token})
         except Exception as e:
             logger.error(f"Error in stream thread worker: {e}")
@@ -556,7 +616,8 @@ async def websocket_chat_endpoint(websocket: WebSocket):
             
             # 2. Generate and stream tokens via WebSocket
             full_answer = ""
-            for token in llm_service.generate_stream(message, contexts, history):
+            llm_mode = request_data.get("llm_mode") or settings.LLM_MODE
+            for token in llm_service.generate_stream(message, contexts, history, llm_mode=llm_mode):
                 full_answer += token
                 await websocket.send_json({"type": "token", "token": token})
                 
@@ -626,4 +687,13 @@ async def health_check():
         "mongodb": "connected" if db_connected else "disconnected",
         "redis": "connected" if redis_connected else "disconnected",
         "qdrant": f"connected to {settings.QDRANT_HOST}:{settings.QDRANT_PORT}"
+    }
+
+@app.get("/api/config")
+async def get_config():
+    return {
+        "llm_mode": settings.LLM_MODE,
+        "llm_model_id": settings.LLM_MODEL_ID,
+        "nvidia_model": settings.NVIDIA_MODEL,
+        "gemini_model": settings.GEMINI_MODEL
     }

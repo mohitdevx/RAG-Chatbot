@@ -188,7 +188,7 @@ function MessageActions({ text }: { text: string }) {
 
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<'chat' | 'knowledge'>('chat');
+  const [activeTab, setActiveTab] = useState<'chat' | 'knowledge' | 'profile'>('chat');
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
@@ -225,20 +225,42 @@ export default function App() {
 
   // Authentication State
   const [token, setToken] = useState<string | null>(localStorage.getItem('token'));
-  const [username, setUsername] = useState<string | null>(localStorage.getItem('username'));
+  const [username, setUsername] = useState<string | null>(localStorage.getItem('username')); // Maps to email internally
+  const [fullname, setFullname] = useState<string | null>(localStorage.getItem('fullname'));
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
   
-  const [authUsername, setAuthUsername] = useState('');
+  const [authEmail, setAuthEmail] = useState('');
   const [authPassword, setAuthPassword] = useState('');
   const [authConfirmPassword, setAuthConfirmPassword] = useState('');
+  const [authFullname, setAuthFullname] = useState('');
   const [authError, setAuthError] = useState('');
   const [authLoading, setAuthLoading] = useState(false);
+
+  // User Profile Settings State
+  const [profileFullname, setProfileFullname] = useState('');
+  const [profileCurrentPassword, setProfileCurrentPassword] = useState('');
+  const [profileNewPassword, setProfileNewPassword] = useState('');
+  const [profileConfirmPassword, setProfileConfirmPassword] = useState('');
+  const [profileError, setProfileError] = useState('');
+  const [profileLoading, setProfileLoading] = useState(false);
+  const [llmMode, setLlmMode] = useState<'local' | 'nvidia' | 'gemini'>('local');
+
+  const handleOpenProfilePage = () => {
+    setProfileFullname(fullname || '');
+    setProfileCurrentPassword('');
+    setProfileNewPassword('');
+    setProfileConfirmPassword('');
+    setProfileError('');
+    setActiveTab('profile');
+  };
 
   const handleLogout = () => {
     localStorage.removeItem('token');
     localStorage.removeItem('username');
+    localStorage.removeItem('fullname');
     setToken(null);
     setUsername(null);
+    setFullname(null);
     setSessions([]);
     setMessages([]);
     setCurrentSessionId(null);
@@ -251,8 +273,10 @@ export default function App() {
       });
       if (res.ok) {
         const data = await res.json();
-        setUsername(data.username);
-        localStorage.setItem('username', data.username);
+        setUsername(data.email);
+        setFullname(data.fullname);
+        localStorage.setItem('username', data.email);
+        localStorage.setItem('fullname', data.fullname);
       } else {
         handleLogout();
       }
@@ -271,7 +295,7 @@ export default function App() {
     e.preventDefault();
     setAuthError('');
     
-    if (!authUsername.trim() || !authPassword.trim()) {
+    if (!authEmail.trim() || !authPassword.trim() || (authMode === 'register' && !authFullname.trim())) {
       setAuthError('Please fill in all fields.');
       return;
     }
@@ -288,32 +312,39 @@ export default function App() {
         const res = await fetch(`${BACKEND_URL}/api/login`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ username: authUsername.trim(), password: authPassword.trim() })
+          body: JSON.stringify({ email: authEmail.trim(), password: authPassword.trim() })
         });
         
         if (res.ok) {
           const data = await res.json();
           localStorage.setItem('token', data.access_token);
-          localStorage.setItem('username', data.username);
+          localStorage.setItem('username', data.email);
+          localStorage.setItem('fullname', data.fullname);
           setToken(data.access_token);
-          setUsername(data.username);
-          setAuthUsername('');
+          setUsername(data.email);
+          setFullname(data.fullname);
+          setAuthEmail('');
           setAuthPassword('');
-          showToast('success', `Welcome back, ${data.username}!`);
+          showToast('success', `Welcome back, ${data.fullname}!`);
         } else {
           const data = await res.json();
-          setAuthError(data.detail || 'Invalid username or password.');
+          setAuthError(data.detail || 'Invalid email or password.');
         }
       } else {
         const res = await fetch(`${BACKEND_URL}/api/register`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ username: authUsername.trim(), password: authPassword.trim() })
+          body: JSON.stringify({ 
+            email: authEmail.trim(), 
+            password: authPassword.trim(),
+            fullname: authFullname.trim()
+          })
         });
         
         if (res.ok) {
           showToast('success', 'Registration successful! Please sign in.');
           setAuthMode('login');
+          setAuthFullname('');
           setAuthPassword('');
           setAuthConfirmPassword('');
         } else {
@@ -329,6 +360,64 @@ export default function App() {
     }
   };
 
+  const handleSaveProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setProfileError('');
+    
+    if (!profileFullname.trim()) {
+      setProfileError('Full Name is required.');
+      return;
+    }
+    
+    const payload: any = {
+      fullname: profileFullname.trim()
+    };
+    
+    if (profileNewPassword) {
+      if (!profileCurrentPassword) {
+        setProfileError('Current password is required to set a new password.');
+        return;
+      }
+      if (profileNewPassword !== profileConfirmPassword) {
+        setProfileError('New passwords do not match.');
+        return;
+      }
+      if (profileNewPassword.length < 6) {
+        setProfileError('New password must be at least 6 characters long.');
+        return;
+      }
+      payload.current_password = profileCurrentPassword;
+      payload.new_password = profileNewPassword;
+    }
+    
+    setProfileLoading(true);
+    
+    try {
+      const res = await fetch(`${BACKEND_URL}/api/users/profile`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
+        body: JSON.stringify(payload)
+      });
+      
+      if (res.ok) {
+        showToast('success', 'Profile updated successfully.');
+        setFullname(profileFullname.trim());
+        localStorage.setItem('fullname', profileFullname.trim());
+      } else {
+        const data = await res.json();
+        setProfileError(data.detail || 'Failed to update profile.');
+      }
+    } catch (err) {
+      console.error('Profile update error:', err);
+      setProfileError('Network error. Failed to update.');
+    } finally {
+      setProfileLoading(false);
+    }
+  };
+
   // Initial Fetches with automatic retries in case the backend is booting up
   useEffect(() => {
     if (!token) return;
@@ -337,6 +426,7 @@ export default function App() {
 
     const runInit = async () => {
       const success = await fetchSessions();
+      fetchLlmConfig();
       if (!success && retryCount < maxRetries) {
         retryCount++;
         setTimeout(runInit, 1500); // Retry every 1.5 seconds
@@ -391,6 +481,23 @@ export default function App() {
       console.error('Error fetching sessions:', err);
     }
     return false;
+  };
+
+  const fetchLlmConfig = async () => {
+    if (!token) return;
+    try {
+      const res = await fetch(`${BACKEND_URL}/api/config`, {
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.llm_mode) {
+          setLlmMode(data.llm_mode);
+        }
+      }
+    } catch (err) {
+      console.error('Error fetching LLM config:', err);
+    }
   };
 
   const fetchDocuments = async () => {
@@ -507,7 +614,8 @@ export default function App() {
         },
         body: JSON.stringify({
           message: queryText,
-          session_id: currentSessionId
+          session_id: currentSessionId,
+          llm_mode: llmMode
         })
       });
 
@@ -729,14 +837,29 @@ export default function App() {
           <form onSubmit={handleAuthSubmit} className="auth-form">
             {authError && <div className="auth-error-alert">{authError}</div>}
             
+            {authMode === 'register' && (
+              <div className="auth-field">
+                <label className="auth-label">Full Name</label>
+                <input 
+                  type="text" 
+                  className="auth-input" 
+                  placeholder="Enter full name"
+                  value={authFullname}
+                  onChange={(e) => setAuthFullname(e.target.value)}
+                  required
+                  disabled={authLoading}
+                />
+              </div>
+            )}
+            
             <div className="auth-field">
-              <label className="auth-label">Username</label>
+              <label className="auth-label">Email</label>
               <input 
-                type="text" 
+                type="email" 
                 className="auth-input" 
-                placeholder="Enter username"
-                value={authUsername}
-                onChange={(e) => setAuthUsername(e.target.value)}
+                placeholder="Enter email address"
+                value={authEmail}
+                onChange={(e) => setAuthEmail(e.target.value)}
                 required
                 disabled={authLoading}
               />
@@ -771,7 +894,14 @@ export default function App() {
             )}
             
             <button type="submit" className="auth-submit-btn" disabled={authLoading}>
-              {authLoading ? 'Please wait...' : authMode === 'login' ? 'Sign In' : 'Sign Up'}
+              {authLoading ? (
+                <div className="auth-btn-spinner-container">
+                  <span className="auth-spinner"></span>
+                  <span>Please wait...</span>
+                </div>
+              ) : (
+                authMode === 'login' ? 'Sign In' : 'Sign Up'
+              )}
             </button>
           </form>
           
@@ -908,22 +1038,17 @@ export default function App() {
           </div>
         </div>
 
-        {/* User Profile / Logout section */}
-        <div className="sidebar-footer">
+        {/* User Profile Footer */}
+        <div className="sidebar-footer" onClick={handleOpenProfilePage}>
           <div className="user-profile-info">
-            <div className="user-avatar">{username ? username[0].toUpperCase() : 'U'}</div>
+            <div className="user-avatar">
+              {fullname ? fullname.split(' ').map((n: string) => n[0]).join('').substring(0, 2).toUpperCase() : (username ? username[0].toUpperCase() : 'U')}
+            </div>
             <div className="user-details">
-              <span className="user-username">{username}</span>
-              <span className="user-role">User</span>
+              <span className="user-fullname">{fullname || username}</span>
+              <span className="user-username-sub">Account Settings</span>
             </div>
           </div>
-          <button className="logout-btn" onClick={handleLogout} title="Log Out">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
-              <polyline points="16 17 21 12 16 7"></polyline>
-              <line x1="21" y1="12" x2="9" y2="12"></line>
-            </svg>
-          </button>
         </div>
       </aside>
 
@@ -942,13 +1067,41 @@ export default function App() {
               </svg>
             </button>
             <div className="panel-title">
-              {activeTab === 'chat' ? 'Qwen RAG Assistant' : 'Knowledge Manager & Ingest'}
+              {activeTab === 'chat' ? 'Qwen RAG Assistant' : activeTab === 'knowledge' ? 'Knowledge Manager & Ingest' : 'Account & Profile Settings'}
             </div>
           </div>
 
+          {activeTab === 'chat' && (
+            <div className="model-selector-container">
+              <span className="model-selector-label">LLM Mode:</span>
+              <div className="model-selector-toggle">
+                <button 
+                  className={`model-selector-btn ${llmMode === 'local' ? 'active' : ''}`}
+                  onClick={() => setLlmMode('local')}
+                  title="Use Local 0.5B model"
+                >
+                  Local
+                </button>
+                <button 
+                  className={`model-selector-btn ${llmMode === 'nvidia' ? 'active' : ''}`}
+                  onClick={() => setLlmMode('nvidia')}
+                  title="Use NVIDIA stepfun-ai/step-3.7-flash model"
+                >
+                  NVIDIA (Step-3.7)
+                </button>
+                <button 
+                  className={`model-selector-btn ${llmMode === 'gemini' ? 'active' : ''}`}
+                  onClick={() => setLlmMode('gemini')}
+                  title="Use Google Gemini 3.5 Flash model"
+                >
+                  Gemini (3.5 Flash)
+                </button>
+              </div>
+            </div>
+          )}
         </header>
 
-        {activeTab === 'chat' ? (
+        {activeTab === 'chat' && (
           <div className="chat-container">
             {/* Messages Feed */}
             <div className="messages-list">
@@ -1057,7 +1210,9 @@ export default function App() {
               </div>
             </div>
           </div>
-        ) : (
+        )}
+
+        {activeTab === 'knowledge' && (
           /* Knowledge Base Tab */
           <div className="knowledge-container">
             <div className="kb-max-width">
@@ -1204,6 +1359,102 @@ export default function App() {
                     </table>
                   )}
                 </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'profile' && (
+          <div className="profile-page-container">
+            <div className="profile-page-max-width">
+              <div className="profile-page-card">
+                <div className="profile-page-header">
+                  <div className="profile-large-avatar">
+                    {fullname ? fullname.split(' ').map((n: string) => n[0]).join('').substring(0, 2).toUpperCase() : (username ? username[0].toUpperCase() : 'U')}
+                  </div>
+                  <div className="profile-header-details">
+                    <h2 className="profile-display-name">{fullname || username}</h2>
+                    <p className="profile-display-email">{username}</p>
+                  </div>
+                </div>
+
+                <form onSubmit={handleSaveProfile} className="profile-page-form">
+                  {profileError && <div className="auth-error-alert" style={{ marginBottom: '16px' }}>{profileError}</div>}
+                  
+                  <div className="profile-form-section">
+                    <h3 className="profile-form-section-title">Personal Details</h3>
+                    <div className="auth-field">
+                      <label className="auth-label">Full Name</label>
+                      <input 
+                        type="text" 
+                        className="auth-input" 
+                        value={profileFullname}
+                        onChange={(e) => setProfileFullname(e.target.value)}
+                        required
+                        disabled={profileLoading}
+                      />
+                    </div>
+                    
+                    <div className="auth-field" style={{ marginTop: '12px' }}>
+                      <label className="auth-label">Email Address</label>
+                      <input 
+                        type="email" 
+                        className="auth-input" 
+                        value={username || ''}
+                        disabled
+                        style={{ opacity: 0.6, cursor: 'not-allowed' }}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="profile-form-section">
+                    <h3 className="profile-form-section-title">Change Password</h3>
+                    <div className="auth-field">
+                      <label className="auth-label">Current Password</label>
+                      <input 
+                        type="password" 
+                        className="auth-input" 
+                        placeholder="Required to change password"
+                        value={profileCurrentPassword}
+                        onChange={(e) => setProfileCurrentPassword(e.target.value)}
+                        disabled={profileLoading}
+                      />
+                    </div>
+                    
+                    <div className="auth-field">
+                      <label className="auth-label">New Password</label>
+                      <input 
+                        type="password" 
+                        className="auth-input" 
+                        placeholder="At least 6 characters"
+                        value={profileNewPassword}
+                        onChange={(e) => setProfileNewPassword(e.target.value)}
+                        disabled={profileLoading}
+                      />
+                    </div>
+                    
+                    <div className="auth-field">
+                      <label className="auth-label">Confirm New Password</label>
+                      <input 
+                        type="password" 
+                        className="auth-input" 
+                        placeholder="Re-enter new password"
+                        value={profileConfirmPassword}
+                        onChange={(e) => setProfileConfirmPassword(e.target.value)}
+                        disabled={profileLoading}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="profile-page-actions">
+                    <button type="submit" className="profile-save-btn" disabled={profileLoading}>
+                      {profileLoading ? 'Saving Changes...' : 'Save Changes'}
+                    </button>
+                    <button type="button" className="profile-logout-btn" onClick={handleLogout} disabled={profileLoading}>
+                      Log Out Account
+                    </button>
+                  </div>
+                </form>
               </div>
             </div>
           </div>

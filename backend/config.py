@@ -11,6 +11,12 @@ class Settings(BaseSettings):
     EMBEDDING_MODEL_ID: str = os.getenv("EMBEDDING_MODEL_ID", "BAAI/bge-small-en-v1.5")
     HF_HOME: str = os.getenv("HF_HOME", "./hf_cache")
     
+    LLM_MODE: str = os.getenv("LLM_MODE", "local")
+    NVIDIA_API_KEY: str = os.getenv("NVIDIA_API_KEY", "")
+    NVIDIA_MODEL: str = os.getenv("NVIDIA_MODEL", "stepfun-ai/step-3.7-flash")
+    GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
+    GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
+    
     class Config:
         env_file = ".env"
         extra = "ignore"
