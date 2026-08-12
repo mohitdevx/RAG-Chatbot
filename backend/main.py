@@ -131,6 +131,9 @@ class ChatRequest(BaseModel):
 class UpdateSessionRequest(BaseModel):
     title: str
 
+class TruncateSessionRequest(BaseModel):
+    message_index: int
+
 class UserRegister(BaseModel):
     email: str
     password: str
@@ -455,6 +458,37 @@ async def update_session(session_id: str, request: UpdateSessionRequest, current
         )
         
     return {"message": "Session updated successfully"}
+
+@app.post("/api/sessions/{session_id}/truncate")
+async def truncate_session(session_id: str, request: TruncateSessionRequest, current_user: dict = Depends(get_current_user)):
+    db = get_db()
+    if db is None:
+        raise HTTPException(status_code=500, detail="Database connection not available")
+        
+    username = current_user["sub"]
+    try:
+        session = db.chat_sessions.find_one({"_id": ObjectId(session_id), "username": username})
+    except Exception:
+        session = db.chat_sessions.find_one({"session_id": session_id, "username": username})
+        
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+        
+    messages = session.get("messages", [])
+    truncated_messages = messages[:request.message_index]
+    
+    try:
+        db.chat_sessions.update_one(
+            {"_id": ObjectId(session_id), "username": username},
+            {"$set": {"messages": truncated_messages, "updated_at": datetime.utcnow()}}
+        )
+    except Exception:
+        db.chat_sessions.update_one(
+            {"session_id": session_id, "username": username},
+            {"$set": {"messages": truncated_messages, "updated_at": datetime.utcnow()}}
+        )
+        
+    return {"message": "Session history truncated successfully"}
 
 @app.post("/api/chat")
 async def chat_endpoint(request: ChatRequest, current_user: dict = Depends(get_current_user)):

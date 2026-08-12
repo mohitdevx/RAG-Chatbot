@@ -103,6 +103,77 @@ function CodeBlock({ code, lang }: { code: string; lang: string }) {
   );
 }
 
+// Helper to parse thinking content wrapped in <think>...</think>
+function parseThinkingContent(content: string): { prefix: string; thinking: string; answer: string; isThinkingActive: boolean } {
+  const thinkStartTag = '<think>';
+  const thinkEndTag = '</think>';
+
+  const startIndex = content.indexOf(thinkStartTag);
+  if (startIndex === -1) {
+    return { prefix: '', thinking: '', answer: content, isThinkingActive: false };
+  }
+
+  const prefix = content.slice(0, startIndex);
+  const endIndex = content.indexOf(thinkEndTag);
+  if (endIndex === -1) {
+    // The think block started but hasn't ended yet
+    const thinking = content.slice(startIndex + thinkStartTag.length);
+    return { prefix, thinking, answer: '', isThinkingActive: true };
+  }
+
+  // The think block is complete
+  const thinking = content.slice(startIndex + thinkStartTag.length, endIndex);
+  const answer = content.slice(endIndex + thinkEndTag.length);
+  return { prefix, thinking, answer, isThinkingActive: false };
+}
+
+// Collapsible block to show the thinking process of models like DeepSeek or Gemini Thinking
+function ThinkingBlock({ thinking, isActive }: { thinking: string; isActive: boolean }) {
+  const [collapsed, setCollapsed] = useState(true);
+
+  if (!thinking && !isActive) return null;
+
+  return (
+    <div className={`thinking-block ${isActive ? 'active' : ''} ${collapsed ? 'collapsed' : ''}`}>
+      <div className="thinking-header" onClick={() => setCollapsed(!collapsed)}>
+        <div className="thinking-header-left">
+          <svg className="thinking-brain-icon" viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" strokeWidth="2" fill="none">
+            <path d="M9.5 2A2.5 2.5 0 0 1 12 4.5v15a2.5 2.5 0 0 1-4.96-.44 2.5 2.5 0 0 1 0-3.12 3 3 0 0 1 0-4.88 2.5 2.5 0 0 1 0-3.12A2.5 2.5 0 0 1 9.5 2z"/>
+            <path d="M14.5 2A2.5 2.5 0 0 0 12 4.5v15a2.5 2.5 0 0 0 4.96-.44 2.5 2.5 0 0 0 0-3.12 3 3 0 0 0 0-4.88 2.5 2.5 0 0 0 0-3.12A2.5 2.5 0 0 0 14.5 2z"/>
+          </svg>
+          <span className="thinking-title">
+            {isActive ? 'Thinking' : 'Thought process'}
+          </span>
+          {isActive && (
+            <div className="thinking-loader">
+              <span className="dot"></span>
+              <span className="dot"></span>
+              <span className="dot"></span>
+            </div>
+          )}
+        </div>
+        <span className="thinking-toggle-btn">
+          {collapsed ? (
+            <svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" strokeWidth="2.5" fill="none">
+              <polyline points="6 9 12 15 18 9"></polyline>
+            </svg>
+          ) : (
+            <svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" strokeWidth="2.5" fill="none">
+              <polyline points="18 15 12 9 6 15"></polyline>
+            </svg>
+          )}
+        </span>
+      </div>
+      {!collapsed && (
+        <div className="thinking-body">
+          {thinking}
+          {isActive && <span className="streaming-cursor"></span>}
+        </div>
+      )}
+    </div>
+  );
+}
+
 // Markdown parsing component splitting code segments and using github-markdown style
 function MarkdownMessage({ content }: { content: string }) {
   const segments: Array<{ type: 'markdown' | 'code'; content: string; lang?: string }> = [];
@@ -206,6 +277,11 @@ export default function App() {
   
   // System Health
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const messagesListRef = useRef<HTMLDivElement>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const [editingMessageIdx, setEditingMessageIdx] = useState<number | null>(null);
+  const [editingText, setEditingText] = useState('');
+  const [modelSelectorOpen, setModelSelectorOpen] = useState(false);
 
   // Custom Confirmation Modal & Toast state
   const [toast, setToast] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
@@ -449,9 +525,20 @@ export default function App() {
     return () => clearInterval(interval);
   }, [documents]);
 
-  // Keep chat scrolled to bottom
+  // Keep chat scrolled to bottom only if user is already close to the bottom
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const list = messagesListRef.current;
+    if (!list) return;
+
+    const threshold = 150;
+    const isNearBottom = list.scrollHeight - list.scrollTop - list.clientHeight <= threshold;
+
+    const lastMessage = messages[messages.length - 1];
+    const isUserLast = lastMessage && lastMessage.role === 'user';
+
+    if (isNearBottom || isUserLast) {
+      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
   }, [messages]);
 
   // Auto-resize search text box
@@ -581,9 +668,15 @@ export default function App() {
   };
 
   // Standard HTTP Stream token generator
-  const triggerChat = async (queryText: string) => {
+  const triggerChat = async (queryText: string, customMessagesHistory?: Message[]) => {
     if (isGenerating) return;
     setIsGenerating(true);
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    // Use either custom history (for edits) or normal messages list
+    const historyBase = customMessagesHistory || messages;
 
     // 1. Append User Message
     const userMsg: Message = {
@@ -592,7 +685,7 @@ export default function App() {
       timestamp: new Date().toISOString()
     };
     
-    const updatedMessages = [...messages, userMsg];
+    const updatedMessages = [...historyBase, userMsg];
     setMessages(updatedMessages);
 
     // 2. Append Assistant streaming placeholder
@@ -608,6 +701,7 @@ export default function App() {
     try {
       const response = await fetch(`${BACKEND_URL}/api/chat`, {
         method: 'POST',
+        signal: controller.signal,
         headers: { 
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${token}`
@@ -691,7 +785,11 @@ export default function App() {
       });
       fetchSessions();
 
-    } catch (err) {
+    } catch (err: any) {
+      if (err.name === 'AbortError') {
+        console.log('Chat generation was aborted by the user');
+        return;
+      }
       console.error('Error during query:', err);
       setMessages(prev => {
         const updated = [...prev];
@@ -704,7 +802,60 @@ export default function App() {
       });
     } finally {
       setIsGenerating(false);
+      abortControllerRef.current = null;
     }
+  };
+
+  const handleStopGeneration = () => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    setIsGenerating(false);
+    setMessages(prev => {
+      const updated = [...prev];
+      const last = updated[updated.length - 1];
+      if (last && last.role === 'assistant') {
+        last.streaming = false;
+      }
+      return updated;
+    });
+  };
+
+  const handleStartEdit = (idx: number) => {
+    setEditingMessageIdx(idx);
+    setEditingText(messages[idx].content);
+  };
+
+  const handleCancelEdit = () => {
+    setEditingMessageIdx(null);
+    setEditingText('');
+  };
+
+  const handleSaveEdit = async (idx: number) => {
+    if (!editingText.trim()) return;
+    setEditingMessageIdx(null);
+
+    if (currentSessionId) {
+      try {
+        await fetch(`${BACKEND_URL}/api/sessions/${currentSessionId}/truncate`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${token}`
+          },
+          body: JSON.stringify({ message_index: idx })
+        });
+      } catch (err) {
+        console.error('Error truncating session history:', err);
+      }
+    }
+
+    const historyBase = messages.slice(0, idx);
+    const query = editingText;
+    setEditingText('');
+
+    triggerChat(query, historyBase);
   };
 
   const handleSend = (e: React.FormEvent) => {
@@ -1072,31 +1223,52 @@ export default function App() {
           </div>
 
           {activeTab === 'chat' && (
-            <div className="model-selector-container">
-              <span className="model-selector-label">LLM Mode:</span>
-              <div className="model-selector-toggle">
-                <button 
-                  className={`model-selector-btn ${llmMode === 'local' ? 'active' : ''}`}
-                  onClick={() => setLlmMode('local')}
-                  title="Use Local 0.5B model"
-                >
-                  Local
-                </button>
-                <button 
-                  className={`model-selector-btn ${llmMode === 'nvidia' ? 'active' : ''}`}
-                  onClick={() => setLlmMode('nvidia')}
-                  title="Use NVIDIA stepfun-ai/step-3.7-flash model"
-                >
-                  NVIDIA (Step-3.7)
-                </button>
-                <button 
-                  className={`model-selector-btn ${llmMode === 'gemini' ? 'active' : ''}`}
-                  onClick={() => setLlmMode('gemini')}
-                  title="Use Google Gemini 3.5 Flash model"
-                >
-                  Gemini (3.5 Flash)
-                </button>
-              </div>
+            <div className="model-selector-dropdown-wrapper">
+              <button className="model-selector-trigger" onClick={() => setModelSelectorOpen(!modelSelectorOpen)}>
+                <span className="model-selector-trigger-text">
+                  {llmMode === 'local' ? 'Local Qwen 0.5B' : llmMode === 'nvidia' ? 'NVIDIA Step-3.7' : 'Gemini 3.5 Flash'}
+                </span>
+                <svg className="model-selector-chevron" viewBox="0 0 24 24" width="12" height="12" stroke="currentColor" strokeWidth="2.5" fill="none">
+                  <polyline points="6 9 12 15 18 9"></polyline>
+                </svg>
+              </button>
+              {modelSelectorOpen && (
+                <>
+                  <div className="model-selector-backdrop" onClick={() => setModelSelectorOpen(false)} />
+                  <div className="model-selector-menu">
+                    <button 
+                      className={`model-selector-item ${llmMode === 'local' ? 'active' : ''}`}
+                      onClick={() => { setLlmMode('local'); setModelSelectorOpen(false); }}
+                    >
+                      <span className="item-icon">⚡</span>
+                      <div className="item-details">
+                        <span className="item-title">Local Qwen</span>
+                        <span className="item-desc">Fast, offline, 100% private 0.5B model</span>
+                      </div>
+                    </button>
+                    <button 
+                      className={`model-selector-item ${llmMode === 'nvidia' ? 'active' : ''}`}
+                      onClick={() => { setLlmMode('nvidia'); setModelSelectorOpen(false); }}
+                    >
+                      <span className="item-icon">🚀</span>
+                      <div className="item-details">
+                        <span className="item-title">NVIDIA Step-3.7</span>
+                        <span className="item-desc">High-fidelity cloud API model</span>
+                      </div>
+                    </button>
+                    <button 
+                      className={`model-selector-item ${llmMode === 'gemini' ? 'active' : ''}`}
+                      onClick={() => { setLlmMode('gemini'); setModelSelectorOpen(false); }}
+                    >
+                      <span className="item-icon">🤖</span>
+                      <div className="item-details">
+                        <span className="item-title">Gemini 3.5 Flash</span>
+                        <span className="item-desc">Google state-of-the-art model</span>
+                      </div>
+                    </button>
+                  </div>
+                </>
+              )}
             </div>
           )}
         </header>
@@ -1104,7 +1276,7 @@ export default function App() {
         {activeTab === 'chat' && (
           <div className="chat-container">
             {/* Messages Feed */}
-            <div className="messages-list">
+            <div className="messages-list" ref={messagesListRef}>
               {messages.length === 0 ? (
                 <div className="empty-state-container">
                   <h2 className="welcome-title">How can I help you today?</h2>
@@ -1137,8 +1309,50 @@ export default function App() {
                       </div>
                       <div className="message-bubble">
                         <div style={{ position: 'relative' }}>
-                          <MarkdownMessage content={msg.content} />
-                          {msg.streaming && <span className="streaming-cursor"></span>}
+                          {(() => {
+                            if (msg.role === 'user') {
+                              if (editingMessageIdx === idx) {
+                                return (
+                                  <div className="edit-textarea-container">
+                                    <textarea
+                                      className="edit-textarea"
+                                      value={editingText}
+                                      onChange={(e) => setEditingText(e.target.value)}
+                                    />
+                                    <div className="edit-buttons">
+                                      <button className="edit-save-btn" onClick={() => handleSaveEdit(idx)}>Save & Submit</button>
+                                      <button className="edit-cancel-btn" onClick={handleCancelEdit}>Cancel</button>
+                                    </div>
+                                  </div>
+                                );
+                              }
+                              return (
+                                <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap' }}>
+                                  <MarkdownMessage content={msg.content} />
+                                  {msg.streaming && <span className="streaming-cursor"></span>}
+                                  {!isGenerating && (
+                                    <button className="edit-message-btn" onClick={() => handleStartEdit(idx)} title="Edit prompt">
+                                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+                                        <path d="M12 20h9"></path>
+                                        <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path>
+                                      </svg>
+                                    </button>
+                                  )}
+                                </div>
+                              );
+                            }
+                            const { prefix, thinking, answer, isThinkingActive } = parseThinkingContent(msg.content);
+                            return (
+                              <>
+                                {prefix && <MarkdownMessage content={prefix} />}
+                                {(thinking || isThinkingActive) && (
+                                  <ThinkingBlock thinking={thinking} isActive={isThinkingActive && !!msg.streaming} />
+                                )}
+                                {answer && <MarkdownMessage content={answer} />}
+                                {msg.streaming && !isThinkingActive && <span className="streaming-cursor"></span>}
+                              </>
+                            );
+                          })()}
                         </div>
                         {msg.role === 'assistant' && !msg.streaming && (
                           <MessageActions text={msg.content} />
@@ -1197,12 +1411,20 @@ export default function App() {
                     onKeyDown={handleTextareaKeyDown}
                     disabled={isGenerating}
                   />
-                  <button type="submit" className="send-btn" disabled={!inputText.trim() || isGenerating}>
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                      <line x1="12" y1="19" x2="12" y2="5"></line>
-                      <polyline points="5 12 12 5 19 12"></polyline>
-                    </svg>
-                  </button>
+                  {isGenerating ? (
+                    <button type="button" className="send-btn" onClick={handleStopGeneration} title="Stop generating">
+                      <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor">
+                        <rect x="4" y="4" width="16" height="16" rx="1.5" ry="1.5"></rect>
+                      </svg>
+                    </button>
+                  ) : (
+                    <button type="submit" className="send-btn" disabled={!inputText.trim()}>
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+                        <line x1="12" y1="19" x2="12" y2="5"></line>
+                        <polyline points="5 12 12 5 19 12"></polyline>
+                      </svg>
+                    </button>
+                  )}
                 </form>
                 <div className="disclaimer-text">
                   Qwen RAG 0.5B runs locally. Review outputs for accuracy.

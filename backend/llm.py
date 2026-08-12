@@ -102,48 +102,60 @@ class LLMService:
     def generate_stream(self, query: str, contexts: List[str], history: List[Dict[str, str]], llm_mode: str = None) -> Iterator[str]:
         """
         Generates token response stream. Supports both local and external NVIDIA/Gemini models.
+        With graceful fallback to the local model when external APIs fail.
         """
         mode = llm_mode or getattr(settings, "LLM_MODE", "local")
         if mode == "nvidia":
-            yield from self.generate_stream_nvidia(query, contexts, history)
-            return
+            try:
+                yield from self.generate_stream_nvidia(query, contexts, history)
+                return
+            except Exception as e:
+                logger.error(f"NVIDIA API failed, falling back to local model: {e}")
+                yield f"\n\n*(System Note: NVIDIA API failed ({str(e)}). Falling back to local Qwen model...)*\n\n"
+                mode = "local"
         elif mode == "gemini":
-            yield from self.generate_stream_gemini(query, contexts, history)
-            return
+            try:
+                yield from self.generate_stream_gemini(query, contexts, history)
+                return
+            except Exception as e:
+                logger.error(f"Gemini API failed, falling back to local model: {e}")
+                yield f"\n\n*(System Note: Gemini API failed ({str(e)}). Falling back to local Qwen model...)*\n\n"
+                mode = "local"
 
-        try:
-            # Ensure model is loaded
-            self.load_model()
-            
-            prompt_text = self.format_prompt(query, contexts, history)
-            
-            inputs = self.tokenizer([prompt_text], return_tensors="pt")
-            inputs = {k: v.to(self.device) for k, v in inputs.items()}
-            
-            streamer = TextIteratorStreamer(
-                self.tokenizer, 
-                skip_prompt=True, 
-                skip_special_tokens=True
-            )
-            
-            generation_kwargs = dict(
-                **inputs,
-                streamer=streamer,
-                max_new_tokens=512,
-                do_sample=False  # Greedy decoding for high-fidelity exact copy
-            )
-            
-            # Run generation in a separate thread to prevent blocking the async event loop
-            thread = threading.Thread(target=self.model.generate, kwargs=generation_kwargs)
-            thread.start()
-            
-            for new_text in streamer:
-                # Yield tokens as they are generated
-                yield new_text
+        if mode == "local":
+            try:
+                # Ensure model is loaded
+                self.load_model()
                 
-        except Exception as e:
-            logger.error(f"Error during streaming generation: {e}")
-            yield f"Error: Unable to generate response. {str(e)}"
+                prompt_text = self.format_prompt(query, contexts, history)
+                
+                inputs = self.tokenizer([prompt_text], return_tensors="pt")
+                inputs = {k: v.to(self.device) for k, v in inputs.items()}
+                
+                streamer = TextIteratorStreamer(
+                    self.tokenizer, 
+                    skip_prompt=True, 
+                    skip_special_tokens=True
+                )
+                
+                generation_kwargs = dict(
+                    **inputs,
+                    streamer=streamer,
+                    max_new_tokens=512,
+                    do_sample=False  # Greedy decoding for high-fidelity exact copy
+                )
+                
+                # Run generation in a separate thread to prevent blocking the async event loop
+                thread = threading.Thread(target=self.model.generate, kwargs=generation_kwargs)
+                thread.start()
+                
+                for new_text in streamer:
+                    # Yield tokens as they are generated
+                    yield new_text
+                    
+            except Exception as e:
+                logger.error(f"Error during streaming generation: {e}")
+                yield f"Error: Unable to generate response. {str(e)}"
 
     def generate_stream_nvidia(self, query: str, contexts: List[str], history: List[Dict[str, str]]) -> Iterator[str]:
         """
@@ -204,6 +216,9 @@ class LLMService:
             response = requests.post(url, headers=headers, json=payload, stream=True, timeout=120)
             response.raise_for_status()
 
+            in_thinking = False
+            thinking_started = False
+
             for line in response.iter_lines():
                 if line:
                     decoded_line = line.decode('utf-8')
@@ -214,15 +229,30 @@ class LLMService:
                         try:
                             data_json = json.loads(data_content)
                             delta = data_json.get("choices", [{}])[0].get("delta", {})
+                            
+                            reasoning = delta.get("reasoning_content") or delta.get("reasoning")
                             content = delta.get("content")
-                            if content is not None:
+                            
+                            if reasoning:
+                                if not thinking_started:
+                                    yield "<think>"
+                                    thinking_started = True
+                                    in_thinking = True
+                                yield reasoning
+                            elif content:
+                                if in_thinking:
+                                    yield "</think>"
+                                    in_thinking = False
                                 yield content
                         except Exception:
                             pass
+            
+            if in_thinking:
+                yield "</think>"
                             
         except Exception as e:
             logger.error(f"Error during NVIDIA streaming generation: {e}")
-            yield f"Error: Unable to generate response from NVIDIA API. {str(e)}"
+            raise e
 
     def generate_stream_gemini(self, query: str, contexts: List[str], history: List[Dict[str, str]]) -> Iterator[str]:
         """
@@ -280,6 +310,9 @@ class LLMService:
             response = requests.post(url, headers=headers, json=payload, stream=True, timeout=120)
             response.raise_for_status()
 
+            in_thinking = False
+            thinking_started = False
+
             for line in response.iter_lines():
                 if line:
                     decoded_line = line.decode('utf-8')
@@ -290,15 +323,30 @@ class LLMService:
                         try:
                             data_json = json.loads(data_content)
                             delta = data_json.get("choices", [{}])[0].get("delta", {})
+                            
+                            reasoning = delta.get("reasoning_content") or delta.get("reasoning")
                             content = delta.get("content")
-                            if content is not None:
+                            
+                            if reasoning:
+                                if not thinking_started:
+                                    yield "<think>"
+                                    thinking_started = True
+                                    in_thinking = True
+                                yield reasoning
+                            elif content:
+                                if in_thinking:
+                                    yield "</think>"
+                                    in_thinking = False
                                 yield content
                         except Exception:
                             pass
+            
+            if in_thinking:
+                yield "</think>"
                             
         except Exception as e:
             logger.error(f"Error during Gemini streaming generation: {e}")
-            yield f"Error: Unable to generate response from Gemini API. {str(e)}"
+            raise e
 
 # Singleton instance
 llm_service = LLMService()
